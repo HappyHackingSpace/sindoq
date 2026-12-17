@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/happyhackingspace/sindoq/internal/provider"
+	"github.com/happyhackingspace/sindoq/internal/provider/e2b"
 	"github.com/happyhackingspace/sindoq/pkg/event"
 )
 
@@ -284,11 +285,7 @@ type VercelConfig struct {
 }
 
 // E2BConfig configures E2B provider.
-type E2BConfig struct {
-	APIKey   string
-	Template string
-	Timeout  time.Duration
-}
+type E2BConfig = e2b.Config
 
 // KubernetesConfig configures Kubernetes provider.
 type KubernetesConfig struct {
