@@ -165,7 +165,7 @@ fmt.Println(result.Stdout)
 | `seatbelt` | Local | Kernel-level sandboxing via sandbox-exec (macOS) |
 | `kubernetes` | Cloud | Scalable workloads |
 | `vercel` | Cloud | Serverless execution |
-| `e2b` | Cloud | AI code interpreter |
+| `e2b` | Cloud | Experimental. Sandbox creation, status, and stop use the E2B control API. Code execution and file operations are still under development. |
 
 ### Provider Configuration
 

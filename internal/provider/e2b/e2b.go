@@ -18,16 +18,21 @@ import (
 )
 
 const (
-	baseURL = "https://api.e2b.dev"
+	baseURL = "https://api.e2b.app"
 )
 
 func init() {
 	factory.Register("e2b", func(config any) (provider.Provider, error) {
-		cfg, ok := config.(*Config)
-		if !ok && config != nil {
+		switch cfg := config.(type) {
+		case Config:
+			return New(&cfg)
+		case *Config:
+			return New(cfg)
+		case nil:
+			return New(nil)
+		default:
 			return nil, fmt.Errorf("invalid config type for e2b provider")
 		}
-		return New(cfg)
 	})
 }
 
@@ -78,11 +83,21 @@ func (p *Provider) Create(ctx context.Context, opts *provider.CreateOptions) (pr
 	}
 
 	reqBody := map[string]any{
-		"templateId": p.config.Template,
+		"templateID":            p.config.Template,
+		"allow_internet_access": opts.InternetAccess,
+		"secure":                true,
 	}
 
-	if opts.Timeout > 0 {
-		reqBody["timeout"] = int(opts.Timeout.Seconds())
+	if len(opts.Environment) > 0 {
+		reqBody["envVars"] = opts.Environment
+	}
+
+	timeout := p.config.Timeout
+	if timeout == 0 {
+		timeout = opts.Timeout
+	}
+	if timeout > 0 {
+		reqBody["timeout"] = int(timeout.Seconds())
 	}
 
 	body, err := json.Marshal(reqBody)
@@ -90,7 +105,7 @@ func (p *Provider) Create(ctx context.Context, opts *provider.CreateOptions) (pr
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/sandboxes", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/v2/sandboxes", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
@@ -103,29 +118,36 @@ func (p *Provider) Create(ctx context.Context, opts *provider.CreateOptions) (pr
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("create sandbox failed: %s - %s", resp.Status, string(bodyBytes))
+		var detail struct {
+			Message string `json:"message"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&detail) == nil && detail.Message != "" {
+			return nil, fmt.Errorf("create sandbox failed: %s - %s", resp.Status, detail.Message)
+		}
+		return nil, fmt.Errorf("create sandbox failed: %s", resp.Status)
 	}
 
 	var result struct {
-		SandboxID string `json:"sandboxId"`
-		ClientID  string `json:"clientId"`
+		SandboxID string `json:"sandboxID"`
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 
+	if result.SandboxID == "" {
+		return nil, fmt.Errorf("create sandbox: response has no sandboxID")
+	}
+
 	return &Instance{
 		id:       result.SandboxID,
-		clientID: result.ClientID,
 		provider: p,
 		workDir:  opts.WorkDir,
 	}, nil
 }
 
 func (p *Provider) setHeaders(req *http.Request) {
-	req.Header.Set("X-E2B-Api-Key", p.config.APIKey)
+	req.Header.Set("X-API-Key", p.config.APIKey)
 	req.Header.Set("Content-Type", "application/json")
 }
 
@@ -173,7 +195,6 @@ func (p *Provider) Close() error {
 // Instance represents an E2B sandbox instance.
 type Instance struct {
 	id       string
-	clientID string
 	provider *Provider
 	workDir  string
 	mu       sync.RWMutex
@@ -350,12 +371,10 @@ func (i *Instance) Network() provider.Network {
 // Stop terminates the sandbox.
 func (i *Instance) Stop(ctx context.Context) error {
 	i.mu.Lock()
+	defer i.mu.Unlock()
 	if i.stopped {
-		i.mu.Unlock()
 		return nil
 	}
-	i.stopped = true
-	i.mu.Unlock()
 
 	req, err := http.NewRequestWithContext(ctx, "DELETE", baseURL+"/sandboxes/"+i.id, nil)
 	if err != nil {
@@ -369,6 +388,10 @@ func (i *Instance) Stop(ctx context.Context) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("stop sandbox: %s", resp.Status)
+	}
+	i.stopped = true
 	return nil
 }
 
@@ -397,7 +420,23 @@ func (i *Instance) Status(ctx context.Context) (provider.InstanceStatus, error) 
 		return provider.StatusStopped, nil
 	}
 
-	return provider.StatusRunning, nil
+	if resp.StatusCode != http.StatusOK {
+		return provider.StatusError, fmt.Errorf("get sandbox: %s", resp.Status)
+	}
+	var info struct {
+		State string `json:"state"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return provider.StatusError, fmt.Errorf("decode sandbox status: %w", err)
+	}
+	switch info.State {
+	case "running":
+		return provider.StatusRunning, nil
+	case "paused":
+		return provider.StatusPaused, nil
+	default:
+		return provider.StatusError, fmt.Errorf("unexpected E2B sandbox state %q", info.State)
+	}
 }
 
 // e2bFS implements fs.FileSystem for E2B.

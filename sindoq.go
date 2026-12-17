@@ -363,10 +363,11 @@ func (s *sandbox) Stop(ctx context.Context) error {
 		s.mu.Unlock()
 		return nil
 	}
-	s.stopped = true
-	s.mu.Unlock()
-
 	err := s.instance.Stop(ctx)
+	if err == nil {
+		s.stopped = true
+	}
+	s.mu.Unlock()
 	if err != nil {
 		s.eventBus.Emit(event.NewErrorEvent(event.EventSandboxError, s.instance.ID(), err))
 		return NewError("stop", s.providerName, s.instance.ID(), err)
