@@ -19,7 +19,6 @@ package sindoq
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/happyhackingspace/sindoq/internal/factory"
@@ -84,8 +83,7 @@ type sandbox struct {
 	config       *Config
 	detector     *langdetect.Detector
 	eventBus     *event.Bus
-	mu           sync.RWMutex
-	stopped      bool
+	cleanup      provider.StopState
 	providerName string
 }
 
@@ -159,12 +157,9 @@ func (s *sandbox) Provider() string {
 
 // Execute runs code and returns the result.
 func (s *sandbox) Execute(ctx context.Context, code string, opts ...ExecuteOption) (*executor.ExecutionResult, error) {
-	s.mu.RLock()
-	if s.stopped {
-		s.mu.RUnlock()
+	if s.cleanup.Unavailable() {
 		return nil, NewError("execute", s.providerName, s.instance.ID(), ErrSandboxStopped)
 	}
-	s.mu.RUnlock()
 
 	// Build execution config
 	execCfg := DefaultExecuteConfig()
@@ -238,12 +233,9 @@ func (s *sandbox) Execute(ctx context.Context, code string, opts ...ExecuteOptio
 
 // ExecuteAsync runs code asynchronously and returns immediately.
 func (s *sandbox) ExecuteAsync(ctx context.Context, code string, opts ...ExecuteOption) (<-chan *executor.ExecutionResult, error) {
-	s.mu.RLock()
-	if s.stopped {
-		s.mu.RUnlock()
+	if s.cleanup.Unavailable() {
 		return nil, NewError("executeAsync", s.providerName, s.instance.ID(), ErrSandboxStopped)
 	}
-	s.mu.RUnlock()
 
 	results := make(chan *executor.ExecutionResult, 1)
 
@@ -265,12 +257,9 @@ func (s *sandbox) ExecuteAsync(ctx context.Context, code string, opts ...Execute
 
 // ExecuteStream runs code with streaming output.
 func (s *sandbox) ExecuteStream(ctx context.Context, code string, handler executor.StreamHandler, opts ...ExecuteOption) error {
-	s.mu.RLock()
-	if s.stopped {
-		s.mu.RUnlock()
+	if s.cleanup.Unavailable() {
 		return NewError("executeStream", s.providerName, s.instance.ID(), ErrSandboxStopped)
 	}
-	s.mu.RUnlock()
 
 	// Build execution config
 	execCfg := DefaultExecuteConfig()
@@ -331,12 +320,9 @@ func (s *sandbox) ExecuteStream(ctx context.Context, code string, handler execut
 
 // RunCommand executes a shell command in the sandbox.
 func (s *sandbox) RunCommand(ctx context.Context, cmd string, args ...string) (*executor.CommandResult, error) {
-	s.mu.RLock()
-	if s.stopped {
-		s.mu.RUnlock()
+	if s.cleanup.Unavailable() {
 		return nil, NewError("runCommand", s.providerName, s.instance.ID(), ErrSandboxStopped)
 	}
-	s.mu.RUnlock()
 
 	return s.instance.RunCommand(ctx, cmd, args)
 }
@@ -358,33 +344,29 @@ func (s *sandbox) Subscribe(eventType event.EventType, handler event.EventHandle
 
 // Stop terminates the sandbox and releases resources.
 func (s *sandbox) Stop(ctx context.Context) error {
-	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
-		return nil
-	}
-	err := s.instance.Stop(ctx)
-	if err == nil {
-		s.stopped = true
-	}
-	s.mu.Unlock()
+	performed, err := s.cleanup.Stop(ctx, s.instance.Stop)
 	if err != nil {
-		s.eventBus.Emit(event.NewErrorEvent(event.EventSandboxError, s.instance.ID(), err))
+		if performed {
+			s.eventBus.Emit(event.NewErrorEvent(event.EventSandboxError, s.instance.ID(), err))
+		}
 		return NewError("stop", s.providerName, s.instance.ID(), err)
 	}
 
-	s.eventBus.Emit(event.NewEvent(event.EventSandboxStopped, s.instance.ID(), nil))
+	if performed {
+		s.eventBus.Emit(event.NewEvent(event.EventSandboxStopped, s.instance.ID(), nil))
+	}
 	return nil
 }
 
 // Status returns the current sandbox status.
 func (s *sandbox) Status(ctx context.Context) (provider.InstanceStatus, error) {
-	s.mu.RLock()
-	if s.stopped {
-		s.mu.RUnlock()
+	stopped, err := s.cleanup.Wait(ctx)
+	if err != nil {
+		return provider.StatusError, err
+	}
+	if stopped {
 		return provider.StatusStopped, nil
 	}
-	s.mu.RUnlock()
 
 	return s.instance.Status(ctx)
 }

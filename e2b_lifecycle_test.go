@@ -3,6 +3,8 @@ package sindoq
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -75,6 +77,68 @@ func TestE2BSandboxLifecycle(t *testing.T) {
 			}
 			if len(requests) != 0 {
 				t.Fatalf("%d expected requests missing", len(requests))
+			}
+		})
+	}
+}
+
+func TestCleanupWaitsRespectContext(t *testing.T) {
+	for _, target := range []string{"sdk", "provider"} {
+		t.Run(target, func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			deletes := 0
+			original := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = original })
+			http.DefaultTransport = e2bTestTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost {
+					return &http.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader(`{"sandboxID":"test-id"}`))}, nil
+				}
+				if r.Method != http.MethodDelete {
+					return nil, fmt.Errorf("unexpected request %s", r.Method)
+				}
+				deletes++
+				close(entered)
+				<-release
+				return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+			})
+			ctx := context.Background()
+			sb, err := Create(ctx, WithE2BConfig(E2BConfig{APIKey: "fixture"}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stop, status := sb.Stop, sb.Status
+			if target == "provider" {
+				instance := sb.(*sandbox).instance
+				stop, status = instance.Stop, instance.Status
+			}
+			leader := make(chan error, 1)
+			go func() { leader <- stop(ctx) }()
+			<-entered
+			t.Cleanup(func() {
+				close(release)
+				if err := <-leader; err != nil {
+					t.Errorf("initial stop: %v", err)
+				}
+				if deletes != 1 {
+					t.Errorf("sent %d DELETE requests, want one", deletes)
+				}
+			})
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			done := make(chan error, 2)
+			go func() { done <- stop(canceled) }()
+			go func() { _, err := status(canceled); done <- err }()
+			deadline := time.After(time.Second)
+			for range 2 {
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Errorf("waiting caller got %v, want cancellation", err)
+					}
+				case <-deadline:
+					t.Fatal("canceled caller waited for DELETE to finish")
+				}
 			}
 		})
 	}

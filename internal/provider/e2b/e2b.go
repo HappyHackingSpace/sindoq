@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/happyhackingspace/sindoq/internal/factory"
@@ -197,8 +196,7 @@ type Instance struct {
 	id       string
 	provider *Provider
 	workDir  string
-	mu       sync.RWMutex
-	stopped  bool
+	cleanup  provider.StopState
 }
 
 // ID returns the sandbox ID.
@@ -208,12 +206,9 @@ func (i *Instance) ID() string {
 
 // Execute runs code in the sandbox.
 func (i *Instance) Execute(ctx context.Context, code string, opts *executor.ExecutionOptions) (*executor.ExecutionResult, error) {
-	i.mu.RLock()
-	if i.stopped {
-		i.mu.RUnlock()
+	if i.cleanup.Unavailable() {
 		return nil, fmt.Errorf("sandbox stopped")
 	}
-	i.mu.RUnlock()
 
 	if opts == nil {
 		opts = executor.DefaultExecutionOptions()
@@ -370,12 +365,11 @@ func (i *Instance) Network() provider.Network {
 
 // Stop terminates the sandbox.
 func (i *Instance) Stop(ctx context.Context) error {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if i.stopped {
-		return nil
-	}
+	_, err := i.cleanup.Stop(ctx, i.deleteSandbox)
+	return err
+}
 
+func (i *Instance) deleteSandbox(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, "DELETE", baseURL+"/sandboxes/"+i.id, nil)
 	if err != nil {
 		return err
@@ -391,18 +385,18 @@ func (i *Instance) Stop(ctx context.Context) error {
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
 		return fmt.Errorf("stop sandbox: %s", resp.Status)
 	}
-	i.stopped = true
 	return nil
 }
 
 // Status returns the current status.
 func (i *Instance) Status(ctx context.Context) (provider.InstanceStatus, error) {
-	i.mu.RLock()
-	if i.stopped {
-		i.mu.RUnlock()
+	stopped, err := i.cleanup.Wait(ctx)
+	if err != nil {
+		return provider.StatusError, err
+	}
+	if stopped {
 		return provider.StatusStopped, nil
 	}
-	i.mu.RUnlock()
 
 	req, err := http.NewRequestWithContext(ctx, "GET", baseURL+"/sandboxes/"+i.id, nil)
 	if err != nil {
