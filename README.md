@@ -1,5 +1,7 @@
 # sindoq (means "box" in Kurdish) 
 
+English · [Kurmancî](README.kmr.md)
+
 ```
        _         __
   ___ (_)__  ___/ /__  ___ _
